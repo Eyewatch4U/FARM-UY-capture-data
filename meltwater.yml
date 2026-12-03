@@ -1,0 +1,70 @@
+name: Meltwater Auto-Capture · Farmacias UY
+
+on:
+  # Disparo externo desde cron-job.org (workflow_dispatch). Sin schedule nativo
+  # para evitar corridas duplicadas.
+  workflow_dispatch:
+
+concurrency:
+  group: farm-uy-capture
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  capture:
+    name: Capturar Meltwater y enviar al worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar Playwright + Chromium
+        run: |
+          pip install playwright==1.47.0
+          playwright install chromium --with-deps
+
+      - name: Ejecutar capture
+        env:
+          MELTWATER_URL: ${{ secrets.MELTWATER_URL }}
+          MELTWATER_PASSWORD: ${{ secrets.MELTWATER_PASSWORD }}
+          WORKER_INGEST_URL: ${{ secrets.WORKER_INGEST_URL }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          mkdir -p debug_output
+          python capture_meltwater.py 2>&1 | tee debug_output/full_log.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Commit debug log to repo (on failure)
+        if: failure()
+        run: |
+          if [ -d debug_output ]; then
+            for f in debug_output/*; do
+              if [ -f "$f" ] && [ $(stat -c%s "$f") -gt 100000 ]; then
+                head -c 100000 "$f" > "$f.trunc" && mv "$f.trunc" "$f"
+              fi
+            done
+            rm -f debug_output/final.png
+            # nunca comitear tokens firmados
+            sed -i -E 's/(snapshot_token|X-Amz-[A-Za-z]+|Signature|token)=[^&" ]+/\1=REDACTED/g' debug_output/* || true
+            git config user.email "actions@github.com"
+            git config user.name "github-actions[bot]"
+            rm -rf latest_failure && mkdir -p latest_failure
+            cp -r debug_output/* latest_failure/ 2>/dev/null || true
+            git add latest_failure/
+            git commit -m "debug: failure $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "(nothing to commit)"
+            git pull --rebase origin main || true
+            git push
+          fi
+
+      - name: Resultado
+        if: always()
+        run: echo "Ejecución finalizada a las $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
